@@ -80,7 +80,8 @@ defmodule TeslaMate.VehicleCase do
   end
 
   # An API event that announces :continue? to the calling test and is served
-  # only once the test sends :continue to the API mock (:"api_<name>").
+  # only once the test sends :continue to the API mock (:"api_<name>"). Like
+  # any API event, a function is served by calling it, at that moment.
   def held(event) do
     me = self()
 
@@ -88,6 +89,7 @@ defmodule TeslaMate.VehicleCase do
       send(me, :continue?)
 
       receive do
+        :continue when is_function(event, 0) -> event.()
         :continue -> event
       after
         5_000 -> raise "No :continue after 5s"
@@ -135,6 +137,12 @@ defmodule TeslaMate.VehicleCase do
       vehicle_state: struct(State.VehicleState, vehicle_state),
       vehicle_config: struct(State.VehicleConfig, vehicle_config)
     }
+  end
+
+  # An asleep or offline response that carries its date, as an imported row
+  # does.
+  def dated_event(state, ts) when state in ["asleep", "offline"] and is_integer(ts) do
+    %TeslaApi.Vehicle{state: state, drive_state: %State.Drive{timestamp: ts}}
   end
 
   def drive_event(ts, shift_state, speed_mph) do
