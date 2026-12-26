@@ -349,9 +349,11 @@ defmodule TeslaMate.Log do
 
   ## Drive
 
-  def start_drive(%Car{id: id}) do
+  # Dated with start_date, the date of the drive's first position, as
+  # close_drive/1 dates it: never with the time the drive is created.
+  def start_drive(%Car{id: id}, %DateTime{} = start_date) do
     %Drive{car_id: id}
-    |> Drive.changeset(%{start_date: DateTime.utc_now()})
+    |> Drive.changeset(%{start_date: start_date})
     |> Repo.insert()
   end
 
@@ -406,7 +408,7 @@ defmodule TeslaMate.Log do
         },
         windows: [
           w: [
-            order_by: p.date,
+            order_by: [asc: p.date, asc: p.id],
             frame: fragment("RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")
           ]
         ],
@@ -423,7 +425,7 @@ defmodule TeslaMate.Log do
         },
         windows: [
           w: [
-            order_by: p.date,
+            order_by: [asc: p.date, asc: p.id],
             frame: fragment("RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING")
           ]
         ],
@@ -667,23 +669,47 @@ defmodule TeslaMate.Log do
   end
 
   # Takes the address id from the caller, which looks it up outside of any
-  # transaction: the lookup queries Nominatim, which takes a while.
-  def start_charging_process(%Car{id: id}, %{latitude: _, longitude: _} = attrs, opts \\ []) do
+  # transaction: the lookup queries Nominatim, which takes a while. Dated
+  # with start_date, the date of the first charge, as
+  # complete_charging_process/1 dates it: never with the time the charging
+  # process is created. The charging process starts at a position. Given a
+  # stored position of the car, it references that position. Given position
+  # attributes, it stores a new position.
+  def start_charging_process(%Car{id: id}, position, %DateTime{} = start_date, opts \\ []) do
     address_id = Keyword.get(opts, :address_id)
-    position = Map.put(attrs, :car_id, id)
 
     geofence_id =
       with %GeoFence{id: id} <- Locations.find_geofence(position) do
         id
       end
 
-    with {:ok, cproc} <-
-           %ChargingProcess{car_id: id, address_id: address_id, geofence_id: geofence_id}
-           |> ChargingProcess.changeset(%{start_date: DateTime.utc_now(), position: position})
-           |> Repo.insert() do
-      {:ok, Repo.preload(cproc, [:address, :geofence])}
+    {cproc, attrs} =
+      put_position(
+        %ChargingProcess{car_id: id, address_id: address_id, geofence_id: geofence_id},
+        position,
+        %{start_date: start_date}
+      )
+
+    with {:ok, cproc} <- cproc |> ChargingProcess.changeset(attrs) |> Repo.insert() do
+      {:ok, Repo.preload(cproc, [:address, :geofence, :position])}
     end
   end
+
+  defp put_position(
+         %ChargingProcess{car_id: car_id} = cproc,
+         %Position{id: id, car_id: car_id},
+         attrs
+       )
+       when is_integer(id),
+       do: {%ChargingProcess{cproc | position_id: id}, attrs}
+
+  defp put_position(
+         %ChargingProcess{car_id: car_id} = cproc,
+         %{latitude: _, longitude: _} = position,
+         attrs
+       )
+       when not is_struct(position),
+       do: {cproc, Map.put(attrs, :position, Map.put(position, :car_id, car_id))}
 
   def insert_charge(%ChargingProcess{id: id}, attrs) do
     %Charge{charging_process_id: id}
@@ -764,7 +790,13 @@ defmodule TeslaMate.Log do
   end
 
   defp calculate_energy_used(%ChargingProcess{id: id} = charging_process) do
-    phases = determine_phases(charging_process)
+    # each row uses the phase count determined for its reported charger_phases
+    # value (see determine_phases/1)
+    {reported, phases} =
+      charging_process
+      |> determine_phases()
+      |> Enum.map(fn {r, p} -> {r, p && p * 1.0} end)
+      |> Enum.unzip()
 
     query =
       from c in Charge,
@@ -774,7 +806,12 @@ defmodule TeslaMate.Log do
               c.charger_power
             else
               coalesce(
-                type(^phases, :float) * c.charger_actual_current * c.charger_voltage / 1000.0,
+                fragment(
+                  "(?::float8[])[array_position(?::int[], ?)]",
+                  ^phases,
+                  ^reported,
+                  c.charger_phases
+                ) * c.charger_actual_current * c.charger_voltage / 1000.0,
                 c.charger_power
               )
             end *
@@ -792,23 +829,59 @@ defmodule TeslaMate.Log do
     )
   end
 
+  # Returns the phase count to use for each reported charger_phases value.
+  # Processes that never switch keep the original detection; only a charger
+  # that switches between phase counts (e.g. single and three phases following
+  # solar surplus) is detected per reported value.
   defp determine_phases(%ChargingProcess{id: id, car_id: car_id}) do
-    from(c in Charge,
-      select: {
-        avg(
-          c.charger_power * 1000.0 /
-            nullif(type(c.charger_actual_current, :integer) * c.charger_voltage, 0)
-        )
-        |> type(:float),
-        avg(c.charger_phases) |> type(:integer),
-        avg(c.charger_voltage) |> type(:float),
-        count()
-      },
-      group_by: c.charging_process_id,
-      where: c.charging_process_id == ^id
-    )
-    |> Repo.one()
-    |> case do
+    reported_values =
+      from(c in Charge,
+        select: c.charger_phases,
+        distinct: true,
+        where: c.charging_process_id == ^id and not is_nil(c.charger_phases)
+      )
+      |> Repo.all()
+
+    stats =
+      from(c in Charge,
+        select: {
+          avg(
+            c.charger_power * 1000.0 /
+              nullif(type(c.charger_actual_current, :integer) * c.charger_voltage, 0)
+          )
+          |> type(:float),
+          avg(c.charger_phases) |> type(:integer),
+          avg(c.charger_voltage) |> type(:float),
+          count()
+        },
+        where: c.charging_process_id == ^id
+      )
+
+    # Rule: with at most one distinct reported value, detect over all rows as
+    # before. With two or more, detect per reported value: each group needs
+    # more than 15 rows of its own, and rows without charger_phases use
+    # charger_power. Within a group, the averaged reported value is the key.
+    if length(reported_values) > 1 do
+      stats
+      |> where([c], not is_nil(c.charger_phases))
+      |> group_by([c], c.charger_phases)
+      |> Repo.all()
+      |> Enum.map(fn {_p, reported, _v, _n} = group ->
+        {reported, phases_for_group(group, car_id)}
+      end)
+    else
+      phases =
+        stats
+        |> group_by([c], c.charging_process_id)
+        |> Repo.one()
+        |> phases_for_group(car_id)
+
+      Enum.map(reported_values, &{&1, phases})
+    end
+  end
+
+  defp phases_for_group(stats, car_id) do
+    case stats do
       {p, r, v, n} when not is_nil(p) and p > 0 and n > 15 ->
         cond do
           r == round(p) ->
@@ -927,6 +1000,153 @@ defmodule TeslaMate.Log do
       _ ->
         recalculate_efficiency(car, settings, opts)
     end
+  end
+
+  ## Open sessions
+
+  # The open drives and then the open charging processes of the car that
+  # delete_open_sessions_before/2 takes, each kind in the order of its ids.
+  def list_open_sessions_before(%Car{id: car_id}, date_limit) do
+    drives = open_drives_before(car_id, date_limit) |> order_by(:id) |> Repo.all()
+
+    charging_processes =
+      open_charging_processes_before(car_id, date_limit) |> order_by(:id) |> Repo.all()
+
+    drives ++ charging_processes
+  end
+
+  # Deletes the car's open drives with their positions and its open charging
+  # processes with their charges, all in one transaction. A charging
+  # process's position is deleted with it unless it is a drive's position,
+  # which stays with the drive.
+  # Takes only sessions whose positions (drive) or charges (charging process)
+  # all lie before date_limit; a nil date_limit takes every open session of
+  # the car. Only its positions or charges date an open session: earlier
+  # versions dated it with the wall-clock time it was created until it was
+  # closed, so its start_date does not. One without any is kept unless
+  # date_limit is nil. Hands back {kind, id, deleted rows} per session.
+  def delete_open_sessions_before(%Car{id: car_id}, date_limit) do
+    Repo.transaction(fn ->
+      drives =
+        open_drives_before(car_id, date_limit)
+        |> select([d], d.id)
+        |> lock("FOR UPDATE")
+        |> Repo.all()
+        |> Enum.map(&delete_open_drive/1)
+
+      charging_processes =
+        open_charging_processes_before(car_id, date_limit)
+        |> select([c], {c.id, c.position_id})
+        |> lock("FOR UPDATE")
+        |> Repo.all()
+        |> Enum.map(&delete_open_charging_process/1)
+
+      drives ++ charging_processes
+    end)
+  end
+
+  # Deletes one session as delete_open_sessions_before/2 does, if it is still
+  # open: a closed session is kept. Hands back {kind, id, deleted rows}, or nil
+  # for a kept session.
+  def delete_open_session(%Drive{id: id}) do
+    Repo.transaction(fn ->
+      from(d in Drive, where: d.id == ^id and is_nil(d.end_date), select: d.id)
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+      |> case do
+        nil -> nil
+        id -> delete_open_drive(id)
+      end
+    end)
+  end
+
+  def delete_open_session(%ChargingProcess{id: id}) do
+    Repo.transaction(fn ->
+      from(c in ChargingProcess,
+        where: c.id == ^id and is_nil(c.end_date),
+        select: {c.id, c.position_id}
+      )
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+      |> case do
+        nil -> nil
+        session -> delete_open_charging_process(session)
+      end
+    end)
+  end
+
+  defp open_drives_before(car_id, date_limit) do
+    from(d in Drive, as: :drive, where: d.car_id == ^car_id and is_nil(d.end_date))
+    |> drives_dated_before(date_limit)
+  end
+
+  defp open_charging_processes_before(car_id, date_limit) do
+    from(c in ChargingProcess,
+      as: :charging_process,
+      where: c.car_id == ^car_id and is_nil(c.end_date)
+    )
+    |> charging_processes_dated_before(date_limit)
+  end
+
+  defp drives_dated_before(query, nil), do: query
+
+  defp drives_dated_before(query, %DateTime{} = date_limit) do
+    from d in query,
+      where:
+        exists(
+          from p in Position,
+            where: p.drive_id == parent_as(:drive).id and p.date < ^date_limit,
+            select: 1
+        ),
+      where:
+        not exists(
+          from p in Position,
+            where: p.drive_id == parent_as(:drive).id and p.date >= ^date_limit,
+            select: 1
+        )
+  end
+
+  defp charging_processes_dated_before(query, nil), do: query
+
+  defp charging_processes_dated_before(query, %DateTime{} = date_limit) do
+    from c in query,
+      where:
+        exists(
+          from ch in Charge,
+            where:
+              ch.charging_process_id == parent_as(:charging_process).id and
+                ch.date < ^date_limit,
+            select: 1
+        ),
+      where:
+        not exists(
+          from ch in Charge,
+            where:
+              ch.charging_process_id == parent_as(:charging_process).id and
+                ch.date >= ^date_limit,
+            select: 1
+        )
+  end
+
+  # The positions' drive_id would only be set to NULL on delete; the terrain
+  # elevation queue entry goes with the drive.
+  defp delete_open_drive(id) do
+    {positions, _} = Repo.delete_all(from p in Position, where: p.drive_id == ^id)
+    {1, _} = Repo.delete_all(from d in Drive, where: d.id == ^id)
+    {:drive, id, positions}
+  end
+
+  # The position is deleted after the charging process, which references it.
+  # A charging process can reference a stored position that belongs to a
+  # drive (start_charging_process/4). That position stays with the drive.
+  defp delete_open_charging_process({id, position_id}) do
+    {charges, _} = Repo.delete_all(from c in Charge, where: c.charging_process_id == ^id)
+    {1, _} = Repo.delete_all(from c in ChargingProcess, where: c.id == ^id)
+
+    {_deleted, _} =
+      Repo.delete_all(from p in Position, where: p.id == ^position_id and is_nil(p.drive_id))
+
+    {:charging_process, id, charges}
   end
 
   ## Update
